@@ -14,6 +14,32 @@ _SKIP_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml"}
 _PREFERRED_HOME_BINS = (Path.home() / ".local" / "bin", Path.home() / "bin")
 
 
+def resolve_link_dir(workspace: Path, *, env: Mapping[str, str] | None = None) -> Path | None:
+    """Return the active user PATH directory used for symlinking tools, if enabled."""
+    if not read_bool_env(BINSMITH_LINK_BINS, default=True):
+        return None
+    active_env = os.environ if env is None else env
+    excluded_dirs = _excluded_link_dirs(active_env, workspace)
+    return _pick_link_dir(active_env, excluded=excluded_dirs)
+
+
+def get_linked_tool_names(workspace: Path, *, env: Mapping[str, str] | None = None) -> tuple[Path | None, set[str]]:
+    """Return (link_dir, set_of_linked_tool_names) pointing into workspace/bin."""
+    link_dir = resolve_link_dir(workspace, env=env)
+    if link_dir is None:
+        return None, set()
+    bin_dir = workspace / "bin"
+    linked: set[str] = set()
+    try:
+        entries = list(link_dir.iterdir())
+    except OSError:
+        return link_dir, linked
+    for entry in entries:
+        if entry.is_symlink() and _points_to_workspace(entry, bin_dir):
+            linked.add(entry.name)
+    return link_dir, linked
+
+
 def link_workspace_bins(workspace: Path) -> None:
     if not read_bool_env(BINSMITH_LINK_BINS, default=True):
         return

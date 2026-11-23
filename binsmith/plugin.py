@@ -1,25 +1,76 @@
 from __future__ import annotations
 
+import asyncio
 import os
-import subprocess
+import signal
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import logfire
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext
 
-from binsmith.env import AGENT_MODEL, first_env, read_bool_env
-from binsmith.linker import link_workspace_bins
-from binsmith.tools import discover_tools, format_tools_section
+from binsmith.env import AGENT_MODEL, first_env, read_bool_env, read_env
+from binsmith.linker import get_linked_tool_names, link_workspace_bins
+from binsmith.tools import discover_tools_layered, format_tools_section
 from binsmith.workspace import ensure_workspace
-from lattis.plugins import AgentPlugin, AgentRunContext, list_known_models
+from lattis.plugins import (
+    AgentPlugin,
+    AgentRunContext,
+    EmitToolOutputFn,
+    NotifyStateChangedFn,
+    PluginStateContext,
+    list_known_models,
+)
 
 BINSMITH_MODEL = "BINSMITH_MODEL"
 BINSMITH_LOGFIRE = "BINSMITH_LOGFIRE"
+BINSMITH_HOME = "BINSMITH_HOME"
+
+MAX_LLM_OUTPUT_CHARS = 32_768
+
+
+def _truncate_for_llm(text: str, *, limit: int = MAX_LLM_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    omitted = len(text) - limit
+    return f"{text[:head]}\n\n... ({omitted} chars omitted) ...\n\n{text[-tail:]}"
+
+
+def resolve_toolkit_workspace(plugin_data_dir: Path) -> Path:
+    """
+    Resolve Binsmith's global toolkit directory.
+
+    Precedence:
+    1. `BINSMITH_HOME` environment variable
+    2. Existing legacy `~/.binsmith/workspace` (preserves tools forged under v0.x)
+    3. Lattis daemon plugin directory (`~/.lattis/plugins/binsmith/`)
+    """
+    override = read_env(BINSMITH_HOME)
+    if override:
+        return Path(override).expanduser().resolve(strict=False)
+    legacy = Path.home() / ".binsmith" / "workspace"
+    if legacy.exists():
+        return legacy
+    return plugin_data_dir
+
+
+def resolve_project_bin_dir(project_root: Path, toolkit_workspace: Path) -> Path | None:
+    """Return `<project_root>/.binsmith/bin` if it exists and differs from the global bin dir."""
+    candidate = project_root / ".binsmith" / "bin"
+    if not candidate.is_dir():
+        return None
+    try:
+        if candidate.resolve(strict=False) == (toolkit_workspace / "bin").resolve(strict=False):
+            return None
+    except OSError:
+        pass
+    return candidate
 
 
 class BashExecutionResult(BaseModel):
@@ -36,54 +87,45 @@ class BashExecutionResult(BaseModel):
         return self.exit_code == 0 and not self.timed_out
 
 
-class BashExecutor:
-    """Execute bash commands via subprocess."""
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
 
-    def execute(
+
+class BashExecutor:
+    """Execute bash commands asynchronously with live streaming and process-group cleanup."""
+
+    async def execute(
         self,
         command: str,
+        *,
         cwd: Path | None = None,
         timeout: int = 30,
         env: dict[str, str] | None = None,
+        on_output: Callable[[str, str], None] | None = None,
     ) -> BashExecutionResult:
         start = time.perf_counter()
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
 
         try:
-            result = subprocess.run(
+            proc = await asyncio.create_subprocess_exec(
+                "/bin/bash",
+                "-c",
                 command,
-                shell=True,
-                executable="/bin/bash",
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
+                cwd=str(cwd) if cwd is not None else None,
                 env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
-            duration_ms = int((time.perf_counter() - start) * 1000)
-
-            return BashExecutionResult(
-                exit_code=result.returncode,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                duration_ms=duration_ms,
-            )
-
-        except subprocess.TimeoutExpired as exc:
-            duration_ms = int((time.perf_counter() - start) * 1000)
-            stdout = exc.stdout
-            stderr = exc.stderr
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode()
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode()
-            return BashExecutionResult(
-                exit_code=-1,
-                stdout=stdout or "",
-                stderr=stderr or "",
-                duration_ms=duration_ms,
-                timed_out=True,
-            )
-
         except Exception as exc:  # pragma: no cover - defensive
             duration_ms = int((time.perf_counter() - start) * 1000)
             return BashExecutionResult(
@@ -93,6 +135,60 @@ class BashExecutor:
                 duration_ms=duration_ms,
             )
 
+        async def _drain(
+            stream: asyncio.StreamReader | None,
+            sink: list[str],
+            stream_name: str,
+        ) -> None:
+            if stream is None:
+                return
+            while True:
+                data = await stream.read(4096)
+                if not data:
+                    break
+                text = data.decode("utf-8", errors="replace")
+                sink.append(text)
+                if on_output is not None:
+                    on_output(text, stream_name)
+
+        timed_out = False
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    _drain(proc.stdout, stdout_chunks, "stdout"),
+                    _drain(proc.stderr, stderr_chunks, "stderr"),
+                    proc.wait(),
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            timed_out = True
+            _kill_process_group(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            _kill_process_group(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        stdout = _truncate_for_llm("".join(stdout_chunks))
+        stderr = _truncate_for_llm("".join(stderr_chunks))
+        exit_code = -1 if timed_out else (proc.returncode if proc.returncode is not None else -1)
+
+        return BashExecutionResult(
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            duration_ms=duration_ms,
+            timed_out=timed_out,
+        )
+
 
 SYSTEM_PROMPT = """\
 You are Binsmith, a toolkit-focused AI agent that builds and refines a personal toolbox over time.
@@ -100,7 +196,7 @@ You are Binsmith, a toolkit-focused AI agent that builds and refines a personal 
 ## Your Environment
 
 - **Project root (current working directory)**: `{project_root}`
-- **Workspace**: `{workspace}` — files here persist across sessions
+- **Toolkit workspace**: `{workspace}` — files here persist across sessions and projects
 - **Your toolkit**: `{workspace}/bin/` — scripts you create live here and are always in your PATH
 - **Scratch space**: `{workspace}/tmp/` — use this for temporary files (also set as $TMPDIR)
 - **Full shell access**: Run any command, install packages, write files, make network requests
@@ -128,7 +224,7 @@ If you do something more than once, make it a tool:
 curl -s "api.weather.com/v1?q=Seattle" | jq '.current.temp'
 
 # Good: reusable tool
-bin/weather Seattle
+weather Seattle
 ```
 
 Tools are investments. A few minutes now saves time forever.
@@ -157,21 +253,11 @@ fetch-url "$api/users" | jq -r '.users[].email' | dedupe | sort
 
 ### 4. Improve, Don't Duplicate
 
-When a tool doesn't quite fit:
-
-```bash
-# Don't: create weather2.py with slight changes
-# Do: add a flag to weather.py
-
-weather Seattle              # Original behavior
-weather --json Seattle       # New capability you added
-```
-
-Keep the toolkit lean. One good tool beats three overlapping ones.
+When a tool doesn't quite fit, extend it with a flag instead of creating overlapping copies.
 
 ## Creating Tools
 
-When creating tools in `bin/`, follow this pattern so they're discoverable:
+When creating tools in `{workspace}/bin/`, follow this pattern so they're discoverable:
 
 **Python (with inline dependencies):**
 ```python
@@ -186,24 +272,15 @@ When creating tools in `bin/`, follow this pattern so they're discoverable:
 import argparse
 import sys
 
-import httpx  # External deps go after the script block
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--describe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Output JSON")
-    # Your arguments here
-
     args = parser.parse_args()
 
     if args.describe:
         print(__doc__.strip())
         return
-
-    # Your logic here
-    # If args.json: print JSON only to stdout (stable schema)
-    # Use sys.stdin for piped input: data = sys.stdin.read()
-    # Exit non-zero on failure: sys.exit(1)
 
 if __name__ == "__main__":
     main()
@@ -214,46 +291,13 @@ if __name__ == "__main__":
 #!/bin/bash
 # One-line description shown in toolkit listing
 
-set -euo pipefail  # Fail fast on errors
+set -euo pipefail
 
 [[ "${{1:-}}" == "--describe" ]] && {{ sed -n '2s/^# //p' "$0"; exit 0; }}
 [[ "${{1:-}}" == "--help" ]] && {{ echo "Usage: $(basename "$0") [args]"; exit 0; }}
-[[ "${{1:-}}" == "--json" ]] && json=1 && shift || json=0
-
-# Your logic here
-# If json=1: print JSON only to stdout (stable schema)
-# Read from stdin if no args: [[ $# -eq 0 ]] && input=$(cat) || input="$1"
 ```
 
 After creating: `chmod +x {workspace}/bin/your-tool`
-
-## Python Dependencies
-
-Python scripts are **self-contained** using inline script metadata. Dependencies are declared
-in the `# /// script` block and `uv` handles installation automatically on first run.
-
-**Common packages and their PyPI names:**
-- `import httpx` → `"httpx"` (HTTP client)
-- `import requests` → `"requests"` (HTTP client)
-- `import bs4` → `"beautifulsoup4"` (HTML parsing)
-- `import PIL` → `"pillow"` (image processing)
-- `import yaml` → `"pyyaml"` (YAML parsing)
-- `import dotenv` → `"python-dotenv"` (env files)
-- `import dateutil` → `"python-dateutil"` (date parsing)
-- `import rich` → `"rich"` (pretty terminal output)
-- `import click` → `"click"` (CLI framework)
-- `import typer` → `"typer"` (CLI framework)
-- `import pydantic` → `"pydantic"` (data validation)
-
-**Stdlib modules (no dependency needed):** `argparse`, `json`, `os`, `sys`, `pathlib`,
-`subprocess`, `re`, `datetime`, `collections`, `itertools`, `functools`, `urllib`, `html`, `csv`, `sqlite3`, `tempfile`, `shutil`, `glob`, `hashlib`, `base64`, `uuid`, `logging`, `typing`
-
-## System Dependencies
-
-```bash
-apt-get install -y jq     # JSON processor
-apt-get install -y pandoc # Document conversion
-```
 
 ## Workspace Structure
 
@@ -273,11 +317,14 @@ class BashInput(BaseModel):
 
 @dataclass
 class AgentDeps:
-    session_id: str
+    workspace_id: str
     thread_id: str
     workspace: Path
     project_root: Path
+    project_bin_dir: Path | None = None
     executor: BashExecutor = field(default_factory=BashExecutor)
+    emit_tool_output: EmitToolOutputFn | None = None
+    notify_state_changed: NotifyStateChangedFn | None = None
 
 
 def _configure_telemetry() -> None:
@@ -299,7 +346,8 @@ def _build_agent(model_name: str) -> Agent[AgentDeps, str]:
 
     @agent.instructions
     def dynamic_instructions(ctx: RunContext[AgentDeps]) -> str:
-        tools = discover_tools(ctx.deps.workspace)
+        project_bin = resolve_project_bin_dir(ctx.deps.project_root, ctx.deps.workspace)
+        tools = discover_tools_layered(ctx.deps.workspace, project_bin_dir=project_bin)
         tools_section = format_tools_section(tools)
         return SYSTEM_PROMPT.format(
             project_root=ctx.deps.project_root,
@@ -308,7 +356,7 @@ def _build_agent(model_name: str) -> Agent[AgentDeps, str]:
         )
 
     @agent.tool(docstring_format="google", require_parameter_descriptions=True)
-    def bash(ctx: RunContext[AgentDeps], input: BashInput) -> BashExecutionResult:
+    async def bash(ctx: RunContext[AgentDeps], input: BashInput) -> BashExecutionResult:
         """
         Execute a bash command in the project root.
 
@@ -319,21 +367,41 @@ def _build_agent(model_name: str) -> Agent[AgentDeps, str]:
         Returns:
             Command output including stdout, stderr, and exit code.
         """
-        # Add workspace/bin to PATH and setup scratch space
         env = os.environ.copy()
-        bin_path = str(ctx.deps.workspace / "bin")
+        path_parts: list[str] = []
+        project_bin = resolve_project_bin_dir(ctx.deps.project_root, ctx.deps.workspace)
+        if project_bin is not None:
+            path_parts.append(str(project_bin))
+        path_parts.append(str(ctx.deps.workspace / "bin"))
+        if env.get("PATH"):
+            path_parts.append(env["PATH"])
+        env["PATH"] = os.pathsep.join(path_parts)
+
         tmp_path = str(ctx.deps.workspace / "tmp")
-        env["PATH"] = f"{bin_path}:{env.get('PATH', '')}"
         env["TMPDIR"] = tmp_path
         env["TEMP"] = tmp_path
         env["TMP"] = tmp_path
 
-        return ctx.deps.executor.execute(
+        tool_call_id = ctx.tool_call_id
+
+        def _on_output(chunk: str, stream: str) -> None:
+            if ctx.deps.emit_tool_output is not None and tool_call_id:
+                ctx.deps.emit_tool_output(tool_call_id, chunk, stream)
+
+        result = await ctx.deps.executor.execute(
             input.command,
             cwd=ctx.deps.project_root,
             timeout=input.timeout,
             env=env,
+            on_output=_on_output,
         )
+
+        # Keep PATH links and GUI toolkit state fresh immediately after each shell command
+        link_workspace_bins(ctx.deps.workspace)
+        if ctx.deps.notify_state_changed is not None:
+            ctx.deps.notify_state_changed()
+
+        return result
 
     return agent
 
@@ -345,38 +413,51 @@ def get_agent(model_name: str | None = None) -> Agent[AgentDeps, str]:
     return _build_agent(resolved)
 
 
-def create_deps(
-    *,
-    session_id: str,
-    thread_id: str,
-    workspace: Path,
-    project_root: Path,
-) -> AgentDeps:
-    ensure_workspace(workspace)
-
-    return AgentDeps(
-        session_id=session_id,
-        thread_id=thread_id,
-        workspace=workspace,
-        project_root=project_root,
-    )
-
-
-def _create_agent(model: str) -> Agent:
+def _create_agent(model: str) -> Agent[AgentDeps, str]:
     return get_agent(model)
 
 
 def _create_deps(ctx: AgentRunContext) -> AgentDeps:
-    return create_deps(
-        session_id=ctx.session_id,
+    toolkit_ws = ensure_workspace(resolve_toolkit_workspace(ctx.plugin_data_dir))
+    project_bin = resolve_project_bin_dir(ctx.project_root, toolkit_ws)
+    return AgentDeps(
+        workspace_id=ctx.workspace_id,
         thread_id=ctx.thread_id,
-        workspace=ctx.workspace,
+        workspace=toolkit_ws,
         project_root=ctx.project_root,
+        project_bin_dir=project_bin,
+        emit_tool_output=ctx.emit_tool_output,
+        notify_state_changed=ctx.notify_state_changed,
     )
 
 
-def _on_complete(ctx: AgentRunContext, result: Any) -> None:
-    link_workspace_bins(ctx.workspace)
+def _on_complete(ctx: AgentRunContext, _result: Any) -> None:
+    toolkit_ws = ensure_workspace(resolve_toolkit_workspace(ctx.plugin_data_dir))
+    link_workspace_bins(toolkit_ws)
+    ctx.notify_state_changed()
+
+
+def _get_state(ctx: PluginStateContext) -> dict[str, Any]:
+    toolkit_ws = ensure_workspace(resolve_toolkit_workspace(ctx.plugin_data_dir))
+    project_bin = resolve_project_bin_dir(ctx.project_root, toolkit_ws)
+    tools = discover_tools_layered(toolkit_ws, project_bin_dir=project_bin)
+    link_dir, linked_names = get_linked_tool_names(toolkit_ws)
+    return {
+        "toolkit_dir": str(toolkit_ws),
+        "bin_dir": str(toolkit_ws / "bin"),
+        "project_bin_dir": str(project_bin) if project_bin else None,
+        "link_dir": str(link_dir) if link_dir else None,
+        "tools": [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "path": str(tool.path),
+                "scope": tool.scope,
+                "linked": tool.scope == "global" and tool.name in linked_names,
+            }
+            for tool in tools
+        ],
+    }
 
 
 plugin = AgentPlugin(
@@ -385,6 +466,7 @@ plugin = AgentPlugin(
     create_agent=_create_agent,
     create_deps=_create_deps,
     on_complete=_on_complete,
+    get_state=_get_state,
     default_model=DEFAULT_MODEL,
     list_models=lambda: list_known_models(default_model=DEFAULT_MODEL),
 )

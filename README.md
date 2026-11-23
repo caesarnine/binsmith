@@ -4,49 +4,51 @@ An agent that accumulates small CLI tools in a persistent workspace.
 <img width="90%" height="90%" alt="Binsmith" src="https://github.com/user-attachments/assets/6d42d9d4-652c-45a5-b880-35bc0a62152a" />
 </p>
 
-Most chat-style agents are “stateless” in the sense that they don’t leave behind reusable artifacts. Binsmith is configured to turn repeated work into scripts and keep them under `workspace/bin` (by default `~/.binsmith/workspace/bin`), so later tasks can compose existing tools instead of re-solving the same problem.
+Most chat-style agents are “stateless” in the sense that they don’t leave behind reusable artifacts. Binsmith turns repeated work into standalone scripts kept under `bin/` (persisting across sessions and projects), so later tasks compose existing tools instead of re-solving the same problem.
 
-Binsmith is distributed as a [Lattis](https://github.com/caesarnine/lattis) plugin.
+Binsmith is distributed as a [Lattis](https://github.com/caesarnine/lattis) plugin and connects directly to the shared Lattis daemon (`~/.lattis/`).
 
 ## Quick start
 
 ```bash
-export GOOGLE_API_KEY=... # see below for other providers
+export GEMINI_API_KEY=... # see below for other providers
 uvx binsmith
 ```
 
-This starts a local server and opens the TUI. A web UI is also available at http://localhost:8000 while running.
+This connects to (or starts) the shared Lattis daemon on `http://127.0.0.1:7700` and opens the TUI for your current project directory with Binsmith as the default agent. The Web Workspace UI is available at `http://127.0.0.1:7700` (including a live **Toolkit** tab inside the right-hand Inspector drawer).
 
-By default, Binsmith uses a global data directory at `~/.binsmith/` so your tools carry across projects. To keep
-storage in the current project directory, run `uvx binsmith --project` (stores data in `.binsmith/`).
-If you run Binsmith via `uvx lattis --agent binsmith`, storage follows your Lattis configuration (`LATTIS_*` env vars).
-This does not change where commands run: the agent still runs shell commands in the project directory.
+By default, Binsmith shares a single global toolkit across all workspaces (`~/.binsmith/workspace/` if already present, otherwise `~/.lattis/plugins/binsmith/`), while running `bash` commands inside whichever project workspace your thread belongs to.
 
-To run the server only (no TUI):
+To layer project-local tools ahead of your global toolkit in the current repository:
 
 ```bash
-uvx binsmith server
-# Open http://localhost:8000 for the web UI
+uvx binsmith --project
 ```
 
-Or run via Lattis alongside other agents:
+This initializes `.binsmith/bin/` in the current project and prepends it ahead of your global `bin/` on `PATH`—without splitting your daemon or thread history.
+
+To run the daemon headless (Web UI + API, no TUI):
 
 ```bash
-uv pip install binsmith
-uvx lattis --agent binsmith
+uvx binsmith daemon
+# Open http://127.0.0.1:7700 for the Web Workspace UI
+```
+
+Or attach to the Global workspace instead of the current directory:
+
+```bash
+uvx binsmith --global
 ```
 
 ## What it does
 
-Binsmith is an agent prompt + a workspace.
+Binsmith is an agent prompt + a persistent, self-growing toolkit:
 
-- It runs commands using a single tool: **`bash`**
-- Your project workspace has `workspace/bin` on the PATH
-- When a task is worth repeating, it writes a script into `workspace/bin`
-- Those scripts persist across sessions and can call each other (Unix-style)
-- It can symlink tools into a user-writable bin directory on your PATH (see Configuration)
-
-Over time you end up with a small toolkit of scripts you and the agent can both use.
+- Runs shell commands asynchronously via a single **`bash`** tool with live streaming output and clean process-group cancellation
+- Prepends `<project>/.binsmith/bin` (if present) and `<toolkit>/bin` to `PATH`
+- Discovers forged tools on every turn (cached by `mtime` + `size`, running `--describe` with safe docstring/comment fallback)
+- Symlinks global tools into a user-writable `PATH` directory (such as `~/.local/bin`) so you can use them directly in your own shell
+- Exposes live toolkit state to Lattis GUIs (`GET /workspaces/{wid}/plugins/binsmith/state`)
 
 Example (tools invented over time; names illustrative):
 
@@ -56,19 +58,18 @@ brief
 todo add "Review PR #42"
 ```
 
-## Workspace layout
+## Toolkit layout
 
 ```text
-~/.binsmith/
-  workspace/
-    bin/      # Scripts Binsmith creates (persists across sessions)
-    data/     # Persistent data files
-    tmp/      # Scratch space
+<toolkit>/          # ~/.lattis/plugins/binsmith/ (or ~/.binsmith/workspace/ if present)
+  bin/              # Scripts Binsmith creates (persists across sessions & projects)
+  data/             # Persistent data files + tool_cache.json
+  tmp/              # Scratch space ($TMPDIR)
 ```
 
 ## Script format
 
-Scripts are intended to be standalone and “git-friendly”. Python scripts use `uv` inline metadata so dependencies are declared in the file:
+Scripts are standalone and git-friendly. Python scripts use `uv` PEP 723 inline metadata so dependencies live right inside the script:
 
 ```python
 #!/usr/bin/env -S uv run --script
@@ -86,97 +87,43 @@ Binsmith is prompted to keep tools composable and discoverable:
 - Prefer stdin/stdout for data flow
 - Produce clean text output by default
 - Support `--json` when machine-readable output makes sense
-- Support `--help` and optionally `--describe`
+- Support `--help` and `--describe`
 - Exit `0` on success, non-zero on failure
 - Reuse or extend existing tools instead of creating near-duplicates
 
-The point is to make workflows like `fetch-url | html2md | summarize` viable.
-
-## How it works (mechanics)
-
-Binsmith is “just” an agent configuration:
-
-- It can run shell commands inside the project directory
-- It can see what’s already in `workspace/bin`
-- It is instructed to:
-  1. use existing scripts when possible
-  2. write scripts when you hit repetition
-  3. improve existing scripts rather than cloning variants
-
-Lattis handles the server, UIs, thread persistence, and session state.
-
 ## Remote usage
 
-A common setup is to run the server on a machine that stays up and connect from anywhere:
+Run the daemon on an always-on machine (e.g., over Tailscale/VPN) and connect from anywhere using the Bearer token from `~/.lattis/auth.token`:
 
 ```bash
 # On the server
-uvx binsmith server --host 0.0.0.0
+uvx binsmith daemon --host 0.0.0.0 --port 7700
 
 # From a client machine (TUI)
-uvx binsmith --server http://your-server:8000
+uvx binsmith --server http://your-server:7700 --token <token>
 
-# Or open http://your-server:8000 in a browser for the web UI
-```
-
-(If you bind to a public interface, keep it on a private network / VPN.)
-
-## Interfaces
-
-Binsmith provides two interfaces, both connecting to the same server and sharing threads:
-
-- **TUI** — Terminal interface, launched by default with `uvx binsmith`
-- **Web UI** — Browser interface at http://localhost:8000
-
-### TUI commands
-
-```text
-/help                     Show help
-/threads                  List threads
-/thread <id>              Switch to thread
-/thread new [id]          Create new thread
-/thread delete <id>       Delete thread
-/clear                    Clear current thread
-/model                    Show current model
-/model list [filter]      List models
-/model set <name>         Set model
-/quit                     Exit
+# Or open http://your-server:7700 in a browser for the Web Workspace UI
 ```
 
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BINSMITH_MODEL` | `google-gla:gemini-2.0-flash` | Default model |
+| `BINSMITH_MODEL` | `google-gla:gemini-3-flash-preview` | Default model |
+| `BINSMITH_HOME` | `~/.lattis/plugins/binsmith` (or legacy `~/.binsmith/workspace`) | Override toolkit directory |
 | `BINSMITH_LOGFIRE` | `0` | Enable Logfire telemetry |
-| `BINSMITH_LINK_BINS` | `1` | Link tools into a writable PATH directory |
-| `BINSMITH_BIN_DIR` | | Override the link directory (should be on your PATH) |
+| `BINSMITH_LINK_BINS` | `1` | Symlink global tools into a writable `PATH` directory |
+| `BINSMITH_BIN_DIR` | | Override the symlink target directory |
 
-Binsmith CLI flags:
+Binsmith only links tools when it can find a writable `PATH` directory under `$HOME` (preferring `~/.local/bin`, then `~/bin`), avoids `workspace/bin` and `$VIRTUAL_ENV/bin`, and never overwrites or shadows existing commands on `PATH`.
 
-- `--global` (default) — store data in `~/.binsmith/`
-- `--project` — store data in `.binsmith/` under the current directory
-
-Binsmith only links tools when it can find a writable PATH directory under your home folder, and it skips names
-that already resolve on PATH to avoid shadowing existing commands. Set `BINSMITH_BIN_DIR` to control the link
-location when you want a specific directory.
-
-When auto-picking a link directory, Binsmith prefers `~/.local/bin` (then `~/bin`) if present on your `PATH`, and
-it avoids linking into the Binsmith workspace `bin/` directory or an active virtualenv’s `bin/`.
-
-Lattis configuration (`LATTIS_*`) controls storage and server settings.
+Lattis configuration (`LATTIS_HOME`, `LATTIS_API_TOKEN`, `LATTIS_CORS_ORIGINS`, etc.) controls daemon storage, auth, and networking.
 
 ## Requirements
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- An API key for at least one model provider
-
-```bash
-export GOOGLE_API_KEY=...     # Google
-export ANTHROPIC_API_KEY=...  # Anthropic
-export OPENAI_API_KEY=...     # OpenAI
-```
+- An API key for at least one model provider (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`)
 
 ## Why the name
 
